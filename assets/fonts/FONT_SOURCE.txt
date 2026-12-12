@@ -1,0 +1,2 @@
+Cairo font files copied from the user's supplied Bakry ERP V9.4.15 project, as requested by the user.
+Included weights: Cairo Regular 400, SemiBold 600, Bold 700, ExtraBold 800.

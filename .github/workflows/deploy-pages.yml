@@ -1,0 +1,50 @@
+name: Publish معرض البغدادي preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/dist/**'
+      - '.github/workflows/deploy-pages.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Prepare static preview
+        shell: bash
+        run: |
+          mkdir -p public
+          cp -R frontend/dist/. public/
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("public")
+          f = p / "index.html"
+          s = f.read_text(encoding="utf-8")
+          s = s.replace('href="/', 'href="./').replace('src="/', 'src="./')
+          f.write_text(s, encoding="utf-8")
+          css = p / "assets" / "styles.css"
+          s = css.read_text(encoding="utf-8")
+          s = s.replace('url("/fonts/', 'url("../fonts/')
+          css.write_text(s, encoding="utf-8")
+          PY
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

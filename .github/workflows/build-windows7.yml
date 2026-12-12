@@ -1,0 +1,115 @@
+name: Build معرض البغدادي Windows 7 installers
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "desktop/**"
+      - "database/**"
+      - "frontend/dist/**"
+      - "assets/**"
+      - "installer/BaghdadiSetup-Windows7.iss"
+      - ".github/workflows/build-windows7.yml"
+permissions:
+  contents: read
+concurrency:
+  group: baghdadi-windows7-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Windows 7 ${{ matrix.arch }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            python_arch: x64
+          - arch: x86
+            python_arch: x86
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8.10"
+          architecture: ${{ matrix.python_arch }}
+          cache: pip
+          cache-dependency-path: desktop/requirements-windows7.txt
+      - name: Install pinned legacy dependencies
+        shell: pwsh
+        run: |
+          python --version
+          python -c "import sys; assert sys.version_info[:3] == (3,8,10), sys.version"
+          python -m pip install --upgrade "pip<25.1"
+          python -m pip install -r desktop/requirements-windows7.txt pytest==7.4.4
+      - name: Check Python 3.8 syntax
+        shell: pwsh
+        run: |
+          python -m compileall -q backend desktop
+          python -c "import ast,pathlib; fs=list(pathlib.Path('backend').rglob('*.py'))+list(pathlib.Path('desktop').rglob('*.py')); [ast.parse(p.read_text(encoding='utf-8'), filename=str(p), feature_version=(3,8)) for p in fs]; print('Python 3.8 syntax OK:',len(fs))"
+      - name: Run project tests
+        run: python -m pytest -q
+      - name: Prepare frontend archive
+        shell: pwsh
+        run: |
+          if (Test-Path frontend_bundle.zip) { Remove-Item frontend_bundle.zip -Force }
+          Compress-Archive -Path frontend/dist/* -DestinationPath frontend_bundle.zip -CompressionLevel Optimal
+      - name: Build Windows 7 application
+        shell: pwsh
+        run: python -m PyInstaller --clean --noconfirm desktop/BaghdadiMobileERP-Windows7.spec
+      - name: Smoke test EXE (capture diagnostics)
+        shell: pwsh
+        env:
+          BAGHDADI_DESKTOP_SMOKE_TEST: "1"
+          BAGHDADI_SMOKE_PORT: "18080"
+        run: |
+          $env:BAGHDADI_DATA_DIR = Join-Path $env:RUNNER_TEMP "Baghdadi-Win7-Smoke-${{ matrix.arch }}"
+          $exe = (Resolve-Path "dist/BaghdadiMobileERP-Windows7/BaghdadiMobileERP.exe").Path
+          $process = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -Wait -PassThru
+          $log = Join-Path $env:BAGHDADI_DATA_DIR "logs/desktop.log"
+          if ($process.ExitCode -ne 0) {
+            Write-Host "EXE exited with code $($process.ExitCode). Diagnostic log follows:"
+            if (Test-Path $log) { Get-Content $log -Tail 250 } else { Write-Host "No desktop.log was created at $log" }
+            throw "EXE smoke test failed: $($process.ExitCode)"
+          }
+          if (!(Test-Path $log)) { throw "EXE exited successfully but did not create diagnostic log: $log" }
+          Write-Host "EXE smoke test log:"
+          Get-Content $log -Tail 100
+      - name: Download and verify Microsoft offline prerequisites
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force runtime | Out-Null
+          $wv = Join-Path $env:GITHUB_WORKSPACE "runtime/MicrosoftEdgeWebView2RuntimeInstaller.exe"
+          $net = Join-Path $env:GITHUB_WORKSPACE "runtime/NDP48-x86-x64-AllOS-ENU.exe"
+          if ("${{ matrix.arch }}" -eq "x64") { $url = "https://go.microsoft.com/fwlink/p/?LinkId=2124701"; $min = 100MB } else { $url = "https://go.microsoft.com/fwlink/p/?LinkId=2099617"; $min = 70MB }
+          Invoke-WebRequest -UseBasicParsing -MaximumRedirection 15 -Uri $url -OutFile $wv
+          Invoke-WebRequest -UseBasicParsing -MaximumRedirection 15 -Uri "https://go.microsoft.com/fwlink/?LinkId=2088631" -OutFile $net
+          if ((Get-Item $wv).Length -lt $min) { throw "WebView2 offline installer too small for ${{ matrix.arch }}" }
+          foreach ($f in @($wv,$net)) { $sig=Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Microsoft Corporation*') { throw "Invalid Microsoft signature: $f" } }
+      - name: Compile Windows 7 Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6/ISCC.exe"
+          & $compiler /DTargetArch=${{ matrix.arch }} installer/BaghdadiSetup-Windows7.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
+      - name: Verify and package
+        shell: pwsh
+        run: |
+          $setup = "dist/installer/Baghdadi-Windows7-${{ matrix.arch }}-0.1.0.exe"
+          if (!(Test-Path $setup) -or (Get-Item $setup).Length -lt 1000000) { throw "Setup missing or invalid: $setup" }
+          $zip = "Baghdadi-Windows7-${{ matrix.arch }}-0.1.0.zip"
+          Compress-Archive -Path "dist/BaghdadiMobileERP-Windows7" -DestinationPath $zip -Force
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          Get-FileHash $setup -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Baghdadi-Windows7-${{ matrix.arch }}-0.1.0
+          path: |
+            Baghdadi-Windows7-${{ matrix.arch }}-0.1.0.zip
+            dist/installer/Baghdadi-Windows7-${{ matrix.arch }}-0.1.0.exe
+          if-no-files-found: error
+          retention-days: 30
